@@ -868,22 +868,38 @@ uint64_t pack(wiegand_card_t *card) {
 }
 
 wiegand_card_t *unpack(uint8_t format_hint, uint8_t length, uint64_t hi, uint64_t lo) {
-    for (int i = 0; i < ARRAY_SIZE(formats); i++) {
-        if (format_hint != 0 && format_hint != formats[i].format) {
-            continue;
+    // When no format hint is given, prefer formats with parity validation
+    // (pass 0) over those without (pass 1). This reduces mis-identification
+    // when multiple formats share the same bit length. See upstream #359.
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < ARRAY_SIZE(formats); i++) {
+            if (format_hint != 0 && format_hint != formats[i].format) {
+                continue;
+            }
+            if (length != formats[i].bits) {
+                continue;
+            }
+            if (formats[i].unpack == NULL) {
+                continue;
+            }
+            if (format_hint == 0) {
+                if (pass == 0 && !formats[i].fields.has_parity) {
+                    continue;
+                }
+                if (pass == 1 && formats[i].fields.has_parity) {
+                    continue;
+                }
+            }
+            wiegand_card_t *card = formats[i].unpack(hi, lo);
+            if (card == NULL) {
+                continue;
+            }
+            card->format = formats[i].format;
+            return card;
         }
-        if (length != formats[i].bits) {
-            continue;
+        if (format_hint != 0) {
+            break;
         }
-        if (formats[i].unpack == NULL) {
-            continue;
-        }
-        wiegand_card_t *card = formats[i].unpack(hi, lo);
-        if (card == NULL) {
-            continue;
-        }
-        card->format = formats[i].format;
-        return card;
     }
     return NULL;
 }
