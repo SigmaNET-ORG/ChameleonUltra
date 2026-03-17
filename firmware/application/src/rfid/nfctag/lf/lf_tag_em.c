@@ -23,6 +23,16 @@ NRF_LOG_MODULE_REGISTER();
 #define ANT_NO_MOD() nrf_gpio_pin_clear(LF_MOD)
 #define LF_125KHZ_BROADCAST_MAX (10)
 
+// --- experiment/issue-175: field check timing and confirmation ---
+// Reduce the silent gap between emulation bursts.
+// Original: bsp_delay_ms(1) = ~1030 us total gap (1000 + 30 us LPCOMP settle).
+// Experiment: 100 us stabilization + 30 us LPCOMP settle = ~130 us total gap.
+#define LF_FIELD_CHECK_SETTLE_US (100)
+// Require consecutive negative field samples before declaring field lost.
+// Mitigates false negatives from transient coupling dips or reader duty cycling.
+#define LF_FIELD_LOST_CONFIRM_COUNT (2)
+static uint8_t m_field_lost_counter = 0;
+
 // Whether the USB light effect is allowed to enable
 extern bool g_usb_led_marquee_enable;
 
@@ -76,6 +86,7 @@ static void lpcomp_event_handler(nrf_lpcomp_event_t event) {
     // set the emulation status logo bit
     m_is_lf_emulating = true;
     g_is_tag_emulating = true;
+    m_field_lost_counter = 0;  // reset confirmation counter on new field detection
     // turn off USB light effect when emulating cards
     g_usb_led_marquee_enable = false;
 
@@ -105,16 +116,30 @@ static void pwm_handler(nrfx_pwm_evt_type_t event_type) {
         return;
     }
 
-    // after last broadcast, force NO_MOD on antenna to measure field.
+    // After last broadcast, force NO_MOD on antenna to measure field.
     ANT_NO_MOD();
-    bsp_delay_ms(1);
+    // experiment/issue-175: reduced settle time (was bsp_delay_ms(1) = 1000 us).
+    // 100 us should be enough for the antenna to settle after modulation,
+    // while keeping the silent gap short enough for sensitive readers.
+    bsp_delay_us(LF_FIELD_CHECK_SETTLE_US);
     // We don't need any events, but only need to detect the state of the field
     NRF_LPCOMP->INTENCLR = LPCOMP_INTENCLR_CROSS_Msk | LPCOMP_INTENCLR_UP_Msk | LPCOMP_INTENCLR_DOWN_Msk | LPCOMP_INTENCLR_READY_Msk;
     if (is_lf_field_exists()) {
+        m_field_lost_counter = 0;  // field confirmed present, reset counter
         nrfx_lpcomp_disable();
         nrfx_pwm_simple_playback(&m_broadcast, m_pwm_seq, LF_125KHZ_BROADCAST_MAX, NRFX_PWM_FLAG_STOP);
     } else {
-        lf_field_lost();
+        // experiment/issue-175: require consecutive negative samples before giving up.
+        // A single false negative (transient dip, reader duty cycle gap) should not
+        // stop emulation immediately.
+        if (++m_field_lost_counter >= LF_FIELD_LOST_CONFIRM_COUNT) {
+            m_field_lost_counter = 0;
+            lf_field_lost();
+        } else {
+            // Field not confirmed lost yet — keep broadcasting.
+            nrfx_lpcomp_disable();
+            nrfx_pwm_simple_playback(&m_broadcast, m_pwm_seq, LF_125KHZ_BROADCAST_MAX, NRFX_PWM_FLAG_STOP);
+        }
     }
 }
 
